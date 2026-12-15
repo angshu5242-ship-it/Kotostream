@@ -1,0 +1,9 @@
+**/.gradle/
+**/build/
+**/local.properties
+**/.idea/
+*.iml
+.DS_Store
+windows/vendor/
+android-mobile/.kotlin/
+android-tv/.kotlin/

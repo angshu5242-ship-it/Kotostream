@@ -1,0 +1,357 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+namespace KotoStream.Windows
+{
+    internal static class Program
+    {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool SetDllDirectory(string lpPathName);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        private static string _runtimeDir = string.Empty;
+
+        [STAThread]
+        private static int Main(string[] args)
+        {
+            try { SetProcessDPIAware(); } catch { }
+
+            PrepareEmbeddedWebView2Runtime();
+
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+
+            bool startTv = HasArg(args, "--tv") || HasArg(args, "/tv");
+            bool smokeTest = HasArg(args, "--smoke-test");
+
+            return RunApp(startTv, smokeTest);
+        }
+
+        private static bool HasArg(string[] args, string flag)
+        {
+            if (args == null) return false;
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], flag, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        private static void PrepareEmbeddedWebView2Runtime()
+        {
+            _runtimeDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "KotoStream",
+                "runtime",
+                "1.0.2903.40"
+            );
+            Directory.CreateDirectory(_runtimeDir);
+
+            ExtractEmbeddedResource("KotoStream.Windows.WebView2Loader.dll", Path.Combine(_runtimeDir, "WebView2Loader.dll"));
+            ExtractEmbeddedResource("KotoStream.Windows.Microsoft.Web.WebView2.Core.dll", Path.Combine(_runtimeDir, "Microsoft.Web.WebView2.Core.dll"));
+            ExtractEmbeddedResource("KotoStream.Windows.Microsoft.Web.WebView2.WinForms.dll", Path.Combine(_runtimeDir, "Microsoft.Web.WebView2.WinForms.dll"));
+
+            SetDllDirectory(_runtimeDir);
+
+            AppDomain.CurrentDomain.AssemblyResolve += delegate (object sender, ResolveEventArgs eventArgs)
+            {
+                string simpleName = new AssemblyName(eventArgs.Name).Name;
+                string candidate = Path.Combine(_runtimeDir, simpleName + ".dll");
+                if (File.Exists(candidate))
+                {
+                    return Assembly.LoadFrom(candidate);
+                }
+                return null;
+            };
+        }
+
+        private static void ExtractEmbeddedResource(string resourceName, string targetPath)
+        {
+            Assembly asm = Assembly.GetExecutingAssembly();
+            using (Stream src = asm.GetManifestResourceStream(resourceName))
+            {
+                if (src == null) return;
+                if (File.Exists(targetPath) && new FileInfo(targetPath).Length == src.Length) return;
+                using (FileStream dst = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.Read))
+                {
+                    src.CopyTo(dst);
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static int RunApp(bool startTv, bool smokeTest)
+        {
+            KotoMainForm form = new KotoMainForm(startTv, smokeTest);
+            Application.Run(form);
+            return form.SmokeTestPassed || !smokeTest ? 0 : 1;
+        }
+    }
+
+    internal sealed class KotoMainForm : Form
+    {
+        private const string BaseUrl = "https://kotostream.dpdns.org";
+        private const string AppHost = "kotostream.dpdns.org";
+        private const int DWMWA_USE_IMMUTABLE_DARK_MODE = 20;
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        private readonly WebView2 _webView;
+        private readonly string _initialUrl;
+        private readonly bool _smokeTest;
+        private bool _isFullscreen;
+        private FormWindowState _prevWindowState = FormWindowState.Normal;
+        private FormBorderStyle _prevBorderStyle = FormBorderStyle.Sizable;
+        private Rectangle _prevBounds;
+
+        public bool SmokeTestPassed { get; private set; }
+
+        public KotoMainForm(bool startTvMode, bool smokeTest)
+        {
+            _smokeTest = smokeTest;
+            _initialUrl = startTvMode ? (BaseUrl + "/?source=tv&tv=1") : (BaseUrl + "/?source=windows");
+
+            Text = startTvMode ? "KotoStream TV" : "KotoStream";
+            BackColor = Color.FromArgb(8, 10, 15);
+            MinimumSize = new Size(900, 560);
+            Size = new Size(1366, 820);
+            StartPosition = FormStartPosition.CenterScreen;
+            KeyPreview = true;
+            if (_smokeTest)
+            {
+                ShowInTaskbar = false;
+                WindowState = FormWindowState.Minimized;
+            }
+
+            LoadEmbeddedIcon();
+            ApplyDarkTitleBar();
+
+            _webView = new WebView2();
+            _webView.Dock = DockStyle.Fill;
+            _webView.DefaultBackgroundColor = Color.FromArgb(8, 10, 15);
+            Controls.Add(_webView);
+
+            Load += delegate { InitWebViewAsync(); };
+        }
+
+        private void LoadEmbeddedIcon()
+        {
+            try
+            {
+                Assembly asm = Assembly.GetExecutingAssembly();
+                using (Stream stream = asm.GetManifestResourceStream("KotoStream.Windows.Assets.KotoStream.ico"))
+                {
+                    if (stream != null) Icon = new Icon(stream);
+                }
+            }
+            catch
+            {
+                // Ignore icon failure
+            }
+        }
+
+        private void ApplyDarkTitleBar()
+        {
+            try
+            {
+                int useDark = 1;
+                DwmSetWindowAttribute(Handle, DWMWA_USE_IMMUTABLE_DARK_MODE, ref useDark, sizeof(int));
+            }
+            catch
+            {
+                // Ignore on older Windows versions
+            }
+        }
+
+        private async void InitWebViewAsync()
+        {
+            try
+            {
+                string dataDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "KotoStream",
+                    "WebView2"
+                );
+                Directory.CreateDirectory(dataDir);
+
+                CoreWebView2EnvironmentOptions options =
+                    new CoreWebView2EnvironmentOptions("--autoplay-policy=no-user-gesture-required");
+                CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, dataDir, options);
+                await _webView.EnsureCoreWebView2Async(env);
+
+                CoreWebView2Settings settings = _webView.CoreWebView2.Settings;
+                settings.IsStatusBarEnabled = false;
+                settings.AreDefaultContextMenusEnabled = true;
+                settings.AreBrowserAcceleratorKeysEnabled = true;
+
+                await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
+                    "window.KotoWindows = { platform: 'windows', version: '2.0.0' };"
+                );
+
+                _webView.CoreWebView2.ContainsFullScreenElementChanged += delegate
+                {
+                    SetFullscreen(_webView.CoreWebView2.ContainsFullScreenElement);
+                };
+
+                _webView.CoreWebView2.NewWindowRequested += delegate (object sender, CoreWebView2NewWindowRequestedEventArgs e)
+                {
+                    Uri uri;
+                    if (Uri.TryCreate(e.Uri, UriKind.Absolute, out uri))
+                    {
+                        if (string.Equals(uri.Host, AppHost, StringComparison.OrdinalIgnoreCase))
+                        {
+                            e.Handled = true;
+                            _webView.CoreWebView2.Navigate(e.Uri);
+                            return;
+                        }
+                        e.Handled = true;
+                    }
+                };
+
+                _webView.CoreWebView2.DocumentTitleChanged += delegate
+                {
+                    string t = _webView.CoreWebView2.DocumentTitle;
+                    if (!string.IsNullOrWhiteSpace(t))
+                    {
+                        Text = t.IndexOf("KotoStream", StringComparison.OrdinalIgnoreCase) >= 0
+                            ? t
+                            : (t + " - KotoStream");
+                    }
+                };
+
+                _webView.CoreWebView2.NavigationCompleted += delegate (object sender, CoreWebView2NavigationCompletedEventArgs e)
+                {
+                    if (_smokeTest)
+                    {
+                        SmokeTestPassed = e.IsSuccess;
+                        Close();
+                    }
+                };
+
+                _webView.KeyDown += delegate (object sender, KeyEventArgs e)
+                {
+                    if (e.KeyCode == Keys.F11)
+                    {
+                        e.Handled = true;
+                        e.SuppressKeyPress = true;
+                        SetFullscreen(!_isFullscreen);
+                    }
+                    else if (e.KeyCode == Keys.Escape && _isFullscreen)
+                    {
+                        e.Handled = true;
+                        e.SuppressKeyPress = true;
+                        SetFullscreen(false);
+                    }
+                    else if (e.KeyCode == Keys.F5)
+                    {
+                        e.Handled = true;
+                        e.SuppressKeyPress = true;
+                        _webView.Reload();
+                    }
+                    else if (e.KeyCode == Keys.T && e.Control && e.Shift)
+                    {
+                        e.Handled = true;
+                        e.SuppressKeyPress = true;
+                        ToggleTvModeInPage();
+                    }
+                };
+
+                if (_smokeTest)
+                {
+                    Timer failSafe = new Timer();
+                    failSafe.Interval = 18000;
+                    failSafe.Tick += delegate
+                    {
+                        failSafe.Stop();
+                        Close();
+                    };
+                    failSafe.Start();
+                }
+
+                _webView.CoreWebView2.Navigate(_initialUrl);
+            }
+            catch (WebView2RuntimeNotFoundException)
+            {
+                if (_smokeTest)
+                {
+                    Close();
+                    return;
+                }
+                DialogResult res = MessageBox.Show(
+                    "Microsoft Edge WebView2 Runtime is required to run KotoStream Desktop.\n\nOpen Microsoft's official WebView2 download page now?",
+                    "KotoStream Desktop Setup",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Information
+                );
+                if (res == DialogResult.Yes)
+                {
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "https://developer.microsoft.com/en-us/microsoft-edge/webview2/",
+                        UseShellExecute = true
+                    });
+                }
+                Close();
+            }
+            catch (Exception ex)
+            {
+                if (_smokeTest)
+                {
+                    Close();
+                    return;
+                }
+                MessageBox.Show("Failed to initialize KotoStream Desktop:\n" + ex.Message, "KotoStream Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Close();
+            }
+        }
+
+        private void ToggleTvModeInPage()
+        {
+            try
+            {
+                _webView.ExecuteScriptAsync(
+                    "(function(){ var cur = localStorage.getItem('kotostream_tv_mode_v1') === 'on'; localStorage.setItem('kotostream_tv_mode_v1', cur ? 'off' : 'on'); location.reload(); })();"
+                );
+            }
+            catch
+            {
+                // Ignore before page ready
+            }
+        }
+
+        private void SetFullscreen(bool enable)
+        {
+            if (enable == _isFullscreen) return;
+            _isFullscreen = enable;
+            if (enable)
+            {
+                _prevWindowState = WindowState;
+                _prevBorderStyle = FormBorderStyle;
+                _prevBounds = Bounds;
+                WindowState = FormWindowState.Normal;
+                FormBorderStyle = FormBorderStyle.None;
+                WindowState = FormWindowState.Maximized;
+            }
+            else
+            {
+                FormBorderStyle = _prevBorderStyle;
+                WindowState = _prevWindowState;
+                if (_prevWindowState == FormWindowState.Normal && _prevBounds.Width > 0)
+                {
+                    Bounds = _prevBounds;
+                }
+            }
+        }
+    }
+}
