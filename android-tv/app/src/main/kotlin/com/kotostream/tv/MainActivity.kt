@@ -101,7 +101,13 @@ class MainActivity : ComponentActivity() {
         textZoom = 100
         mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         cacheMode = WebSettings.LOAD_DEFAULT
+        
+        // Performance optimizations for TV
+        setRenderPriority(WebSettings.RenderPriority.HIGH)
+        layoutAlgorithm = WebSettings.LayoutAlgorithm.NORMAL
+        offscreenPreRaster = true
       }
+      setLayerType(View.LAYER_TYPE_HARDWARE, null)
     }
 
     val cookieManager = CookieManager.getInstance()
