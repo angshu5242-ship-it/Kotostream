@@ -30,6 +30,8 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $outExe) | Out-Nul
   "/reference:System.dll" `
   "/reference:System.Drawing.dll" `
   "/reference:System.Windows.Forms.dll" `
+  "/reference:System.Core.dll" `
+  "/reference:Microsoft.CSharp.dll" `
   "/reference:$coreDll" `
   "/reference:$wfDll" `
   "/resource:$nativeLoader,KotoStream.Windows.WebView2Loader.dll" `
@@ -41,3 +43,18 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $outExe) | Out-Nul
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $item = Get-Item $outExe
 Write-Host ("Built Windows executable: {0} ({1:N0} bytes)" -f $item.FullName, $item.Length)
+
+# Try to build NSIS installer if available
+$nsis = "C:\Program Files (x86)\NSIS\makensis.exe"
+if (Test-Path $nsis) {
+  Write-Host "Building NSIS installer..."
+  $nsiFile = Join-Path $winDir 'KotoStream.nsi'
+  & $nsis $nsiFile
+  $installer = Join-Path $repoRoot 'releases\KotoStream-Setup-1.2.0-x64.exe'
+  if (Test-Path $installer) {
+    $instItem = Get-Item $installer
+    Write-Host ("Built NSIS installer: {0} ({1:N0} bytes)" -f $instItem.FullName, $instItem.Length)
+  }
+} else {
+  Write-Host "NSIS not found at $nsis - skipping installer build. Install NSIS from https://nsis.sourceforge.io/ to build the installer."
+}

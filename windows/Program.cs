@@ -33,6 +33,42 @@ namespace KotoStream.Windows
 
             bool startTv = HasArg(args, "--tv") || HasArg(args, "/tv");
             bool smokeTest = HasArg(args, "--smoke-test");
+            bool install = HasArg(args, "--install") || HasArg(args, "/install");
+            bool uninstall = HasArg(args, "--uninstall") || HasArg(args, "/uninstall");
+
+            if (install)
+            {
+                return InstallApp() ? 0 : 1;
+            }
+            if (uninstall)
+            {
+                return UninstallApp() ? 0 : 1;
+            }
+
+            // Auto-install if running from temp/downloads folder and not already installed
+            if (ShouldAutoInstall())
+            {
+                var result = MessageBox.Show(
+                    "KotoStream is running from a temporary location.\n\nWould you like to install it to Program Files and create Start Menu/Desktop shortcuts?",
+                    "KotoStream Setup",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question
+                );
+                if (result == DialogResult.Yes)
+                {
+                    if (InstallApp())
+                    {
+                        MessageBox.Show("KotoStream installed successfully!", "KotoStream Setup", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        // Launch installed version
+                        LaunchInstalledApp(startTv);
+                        return 0;
+                    }
+                    else
+                    {
+                        MessageBox.Show("Installation failed. Running in portable mode.", "KotoStream Setup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                }
+            }
 
             return RunApp(startTv, smokeTest);
         }
@@ -45,6 +81,233 @@ namespace KotoStream.Windows
                 if (string.Equals(args[i], flag, StringComparison.OrdinalIgnoreCase)) return true;
             }
             return false;
+        }
+
+        private static bool ShouldAutoInstall()
+        {
+            try
+            {
+                string exePath = Assembly.GetExecutingAssembly().Location;
+                string exeDir = Path.GetDirectoryName(exePath);
+                
+                // Check if running from common temporary/download locations
+                string[] tempPatterns = new[]
+                {
+                    Path.GetTempPath(),
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + "\\Downloads",
+                    Environment.GetFolderPath(Environment.SpecialFolder.Desktop),
+                };
+                
+                foreach (string pattern in tempPatterns)
+                {
+                    if (exeDir.StartsWith(pattern, StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Check if already installed
+                        string installDir = GetInstallDir();
+                        if (!string.IsNullOrEmpty(installDir) && Directory.Exists(installDir))
+                        {
+                            return false; // Already installed
+                        }
+                        return true;
+                    }
+                }
+                
+                // Also check if not in Program Files
+                string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                string programFilesX86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+                if (!exeDir.StartsWith(programFiles, StringComparison.OrdinalIgnoreCase) &&
+                    !exeDir.StartsWith(programFilesX86, StringComparison.OrdinalIgnoreCase))
+                {
+                    string installDir = GetInstallDir();
+                    if (!string.IsNullOrEmpty(installDir) && Directory.Exists(installDir))
+                    {
+                        return false; // Already installed elsewhere
+                    }
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static string GetInstallDir()
+        {
+            try
+            {
+                using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\KotoStream"))
+                {
+                    if (key != null)
+                    {
+                        return key.GetValue("InstallDir") as string;
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static bool InstallApp()
+        {
+            try
+            {
+                string sourceExe = Assembly.GetExecutingAssembly().Location;
+                string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                string installDir = Path.Combine(programFiles, "KotoStream");
+                string targetExe = Path.Combine(installDir, "KotoStream.exe");
+                
+                // Create install directory
+                Directory.CreateDirectory(installDir);
+                
+                // Copy self to install directory
+                File.Copy(sourceExe, targetExe, true);
+                
+                // Create uninstaller (copy of self with special name)
+                string uninstallExe = Path.Combine(installDir, "uninstall.exe");
+                File.Copy(sourceExe, uninstallExe, true);
+                
+                // Register uninstaller
+                using (var key = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\KotoStream"))
+                {
+                    key.SetValue("DisplayName", "KotoStream");
+                    key.SetValue("UninstallString", uninstallExe);
+                    key.SetValue("DisplayVersion", "1.2.0");
+                    key.SetValue("Publisher", "KotoStream");
+                    key.SetValue("URLInfoAbout", "https://kotostream.dpdns.org");
+                    key.SetValue("InstallLocation", installDir);
+                    key.SetValue("NoModify", 1);
+                    key.SetValue("NoRepair", 1);
+                }
+                
+                // Write our own registry for detection
+                using (var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\KotoStream"))
+                {
+                    key.SetValue("InstallDir", installDir);
+                    key.SetValue("Version", "1.2.0");
+                }
+                
+                // Create Start Menu shortcuts
+                string startMenuDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu),
+                    "Programs", "KotoStream");
+                Directory.CreateDirectory(startMenuDir);
+                CreateShortcut(Path.Combine(startMenuDir, "KotoStream.lnk"), targetExe, "", targetExe);
+                CreateShortcut(Path.Combine(startMenuDir, "Uninstall.lnk"), uninstallExe, "", uninstallExe);
+                
+                // Create Desktop shortcut
+                string desktopDir = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
+                CreateShortcut(Path.Combine(desktopDir, "KotoStream.lnk"), targetExe, "", targetExe);
+                
+                return true;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Installation failed: " + ex.Message, "KotoStream Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return false;
+            }
+        }
+
+        private static bool UninstallApp()
+        {
+            try
+            {
+                string installDir = GetInstallDir();
+                if (string.IsNullOrEmpty(installDir) || !Directory.Exists(installDir))
+                {
+                    MessageBox.Show("KotoStream is not installed.", "KotoStream Uninstall", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return false;
+                }
+                
+                var result = MessageBox.Show(
+                    "Are you sure you want to uninstall KotoStream?",
+                    "KotoStream Uninstall",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question
+                );
+                if (result != DialogResult.Yes) return false;
+                
+                // Remove Start Menu shortcuts
+                string startMenuDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu),
+                    "Programs", "KotoStream");
+                if (Directory.Exists(startMenuDir))
+                {
+                    File.Delete(Path.Combine(startMenuDir, "KotoStream.lnk"));
+                    File.Delete(Path.Combine(startMenuDir, "Uninstall.lnk"));
+                    try { Directory.Delete(startMenuDir); } catch { }
+                }
+                
+                // Remove Desktop shortcut
+                string desktopDir = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
+                File.Delete(Path.Combine(desktopDir, "KotoStream.lnk"));
+                
+                // Remove registry
+                Microsoft.Win32.Registry.LocalMachine.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\KotoStream", false);
+                Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(@"Software\KotoStream", false);
+                
+                // Schedule directory deletion on reboot (since we're running from it)
+                string uninstallExe = Path.Combine(installDir, "uninstall.exe");
+                if (File.Exists(uninstallExe))
+                {
+                    // Use cmd to delete after a delay
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "cmd.exe",
+                        Arguments = "/c timeout /t 2 & rmdir /s /q \"" + installDir + "\"",
+                        CreateNoWindow = true,
+                        UseShellExecute = false
+                    });
+                }
+                
+                MessageBox.Show("KotoStream has been uninstalled.", "KotoStream Uninstall", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Uninstallation failed: " + ex.Message, "KotoStream Uninstall", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return false;
+            }
+        }
+
+        private static void LaunchInstalledApp(bool startTv)
+        {
+            try
+            {
+                string installDir = GetInstallDir();
+                if (!string.IsNullOrEmpty(installDir))
+                {
+                    string targetExe = Path.Combine(installDir, "KotoStream.exe");
+                    if (File.Exists(targetExe))
+                    {
+                        Process.Start(new ProcessStartInfo
+                        {
+                            FileName = targetExe,
+                            Arguments = startTv ? "--tv" : "",
+                            UseShellExecute = true
+                        });
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void CreateShortcut(string shortcutPath, string targetPath, string arguments, string workingDirectory)
+        {
+            try
+            {
+                Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+                object shell = Activator.CreateInstance(shellType);
+                object shortcut = shellType.InvokeMember("CreateShortcut",
+                    System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { shortcutPath });
+                shortcut.GetType().InvokeMember("TargetPath",
+                    System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { targetPath });
+                shortcut.GetType().InvokeMember("Arguments",
+                    System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { arguments });
+                shortcut.GetType().InvokeMember("WorkingDirectory",
+                    System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { workingDirectory });
+                shortcut.GetType().InvokeMember("Save",
+                    System.Reflection.BindingFlags.InvokeMethod, null, shortcut, null);
+            }
+            catch { }
         }
 
         private static void PrepareEmbeddedWebView2Runtime()
